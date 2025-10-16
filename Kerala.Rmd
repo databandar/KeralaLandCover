@@ -1,0 +1,438 @@
+---
+title: "cover"
+author: "Sugandh"
+date: "2025-08-27"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r}
+libs <- c(
+    "terra",
+    "giscoR",
+    "sf",
+    "tidyverse",
+    "ggtern",
+    "elevatr",
+    "png",
+    "rayshader",
+    "magick"
+)
+
+installed_libraries <- libs %in% rownames(
+    installed.packages()
+)
+
+if(any(installed_libraries == F)){
+    install.packages(
+        libs[!installed_libraries]
+    )
+}
+
+invisible(
+    lapply(
+        libs, library, character.only = T
+    )
+)
+```
+
+```{r}
+# 2. COUNTRY BORDERS
+
+# Install if needed: install.packages("rnaturalearth")
+library(rnaturalearth)
+
+# Get India states data
+india_states <- ne_states(country = "india", returnclass = "sf")
+
+# Filter for Maharashtra
+country_sf <- india_states[india_states$name == "Kerala", ]
+
+# Plot Maharashtra
+plot(sf::st_geometry(country_sf))
+title("Kerala, India")
+
+# Save as PNG
+png("Kerala-borders.png")
+plot(sf::st_geometry(country_sf))
+title("Kerala, India")
+dev.off()
+```
+
+
+
+```{r}
+library(httr)
+
+
+#download the dara from this link 
+urls <- c(
+  
+  "https://lulctimeseries.blob.core.windows.net/lulctimeseriesv003/lc2022/43P_20220101-20230101.tif"
+)
+
+
+
+```
+
+```{r}
+raster_files <- list.files(
+    path = getwd(),
+    pattern = "20230101.tif$",
+    full.names = T
+)
+
+crs <- "EPSG:4326"
+
+for(raster in raster_files){
+    rasters <- terra::rast(raster)
+
+    country <- country_sf |>
+        sf::st_transform(crs = terra::crs(rasters))
+
+    land_cover <- terra::crop(
+        rasters,
+        terra::vect(country),
+        snap = "in",
+        mask = TRUE
+    ) |>
+    terra::aggregate(fact = 5, fun = "modal") |>
+    terra::project(crs)
+
+    terra::writeRaster(
+        land_cover,
+        paste0(raster, "_Kerala.tif"),
+        overwrite = TRUE
+    )
+}
+
+```
+
+
+```{r}
+r_list <- list.files(
+    path = getwd(),
+    pattern = "_Kerala",
+    full.names = T
+)
+
+land_cover_vrt <- terra::vrt(
+    r_list,
+    "Kerala_land_cover_vrt.vrt",
+    overwrite = TRUE
+)
+
+```
+
+```{r}
+ras <- terra::rast(raster_files[[1]])
+raster_color_table <- do.call(data.frame, terra::coltab(ras))
+head(raster_color_table)
+
+hex_code <- ggtern::rgb2hex(
+    r = raster_color_table[,2],
+    g = raster_color_table[,3],
+    b = raster_color_table[,4]
+)
+
+cols <- hex_code[c(2:3, 5:6, 8:12)]
+from <- c(1:2, 4:5, 7:11)
+to <- t(col2rgb(cols))
+land_cover_vrt <- na.omit(land_cover_vrt)
+
+land_cover_Kerala <- terra::subst(
+    land_cover_vrt,
+    from = from,
+    to = to,
+    names = cols
+)
+
+terra::plotRGB(land_cover_Kerala)
+
+```
+
+```{r}
+# 8. DIGITAL ELEVATION MODEL
+elev <- elevatr::get_elev_raster(
+    locations = country_sf,
+    z = 9, clip = "locations"
+)
+
+crs_lambert <- "+proj=laea +lat_0=7 +lon_0=81 +datum=WGS84 +units=m"
+
+land_cover_sl_resampled <- terra::resample(
+    x = land_cover_Kerala,
+    y = terra::rast(elev),
+    method = "near"
+) |>
+terra::project(crs_lambert)
+
+terra::plotRGB(land_cover_sl_resampled)
+
+img_file <- "land_cover_Kerala.png"
+terra::writeRaster(land_cover_sl_resampled, img_file,
+                   overwrite = TRUE, NAflag = 255)
+
+img <- png::readPNG(img_file)
+
+```
+
+```{r}
+# Rayshader 3D plot
+elev_lambert <- terra::rast(elev) |> terra::project(crs_lambert)
+elmat <- rayshader::raster_to_matrix(elev_lambert)
+
+h <- nrow(elev_lambert)
+w <- ncol(elev_lambert)
+
+elmat |>
+    rayshader::height_shade(texture = colorRampPalette(cols[9])(256)) |>
+    rayshader::add_overlay(img, alphalayer = 1) |>
+    rayshader::plot_3d(
+        elmat,
+        zscale = 12,
+        solid = FALSE,
+        shadow = TRUE,
+        shadow_darkness = 1,
+        background = "white",
+        windowsize = c(w/5, h/5),
+        zoom = .5,
+        phi = 85,
+        theta = 0
+    )
+
+rayshader::render_camera(zoom = .58)
+
+```
+
+
+```{r}
+# HDRI lighting for rendering
+u <- "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/4k/air_museum_playground_4k.hdr"
+hdri_file <- basename(u)
+if(!file.exists(hdri_file)){
+  download.file(url = u, destfile = hdri_file, mode = "wb")
+}
+
+filename <- "3d_land_cover_Kerala-dark.png"
+rayshader::render_highquality(
+    filename = filename,
+    preview = TRUE,
+    light = FALSE,
+    environment_light = hdri_file,
+    intensity_env = 1,
+    rotate_env = 90,
+    interactive = FALSE,
+    parallel = TRUE,
+    width = w * 1.5,
+    height = h * 1.5
+)
+
+```
+```{r}
+# Legend & final composite
+legend_name <- "land_cover_legend.png"
+png(legend_name, bg = "transparent", width = 800, height = 400)  
+par(family = "mono", mar = c(1,1,1,1))
+plot(NULL, xaxt="n", yaxt="n", bty="n", ylab="", xlab="", 
+     xlim=0:1, ylim=0:1, xaxs="i", yaxs="i")
+legend(
+    "center",
+    legend = c("Water", "Trees", "Crops", "Built area", "Rangeland"),
+    pch = 15, cex = 2.5, pt.cex = 2, bty = "n",
+    col = c(cols[c(1:2, 4:5, 9)]),
+    fill = c(cols[c(1:2, 4:5, 9)]),
+    border = "grey20",
+    text.col = "black",
+    x.intersp = 1.2,
+    y.intersp = 1.5
+)
+dev.off()
+
+# Read images
+lc_img <- magick::image_read(filename)
+my_legend <- magick::image_read(legend_name)
+
+# Get image dimensions for better positioning
+img_info <- magick::image_info(lc_img)
+img_width <- img_info$width
+img_height <- img_info$height
+
+# Scale main image
+lc_img_scaled <- magick::image_scale(lc_img, "x7000")
+img_info_scaled <- magick::image_info(lc_img_scaled)
+
+# Scale legend bigger
+legend_width <- round(img_info_scaled$width * 0.55)  # 35% of image width (bigger)
+my_legend_scaled <- magick::image_scale(
+    magick::image_background(my_legend, "none"), 
+    paste0(legend_width, "x")
+)
+
+# Start with scaled main image
+p <- lc_img_scaled
+
+# Add title at bottom-right (top of the info block)
+title_offset_x <- round(img_info_scaled$width * 0.01)  # 2% margin from right
+title_offset_y <- round(img_info_scaled$height * 0.04)  # Higher up to avoid overlap
+
+p <- magick::image_annotate(
+    p,
+    text = "Kerala",  # Fixed spelling
+    gravity = "northwest",
+    location = paste0("+", title_offset_x, "+", title_offset_y),
+    size = 600,
+    font = "Times",
+    weight = 700,
+    color = "black"
+)
+
+# Add subtitle below main title
+subtitle_offset_y <- round(img_info_scaled$height * 0.12)  # Below title, no overlap
+
+p <- magick::image_annotate(
+    p,
+    text = "Land cover (2023)",
+    gravity = "northwest",
+    location = paste0("+", title_offset_x, "+", subtitle_offset_y),
+    size = 350,
+    font = "Times",
+    color = "grey20"
+)
+
+# Composite legend below titles in bottom-right
+# Option 1: Use gravity = "northeast" and negative offset to pull legend left
+
+# SOLUTION: Expand canvas to the left, then position legend in the new space
+
+# First, expand the canvas to the left by adding extra width
+extra_width <- round(img_info_scaled$width * 0.15)  # Add 15% more width to the left
+expanded_img <- magick::image_border(p, color = "white", geometry = paste0(extra_width, "x0"))
+
+# Now position the legend in the newly created left space
+legend_offset_x <- round(extra_width * 0.1)  # Position in the expanded left area
+legend_offset_y <- round(img_info_scaled$height * 0.14)  # Below subtitle
+
+p <- magick::image_composite(
+    expanded_img,
+    my_legend_scaled,
+    gravity = "northwest",
+    offset = paste0("+", legend_offset_x, "+", legend_offset_y)
+)
+
+
+# Read and scale the logo
+logo_img <- magick::image_read("logogp.png")
+
+# Scale logo to appropriate size (adjust percentage as needed)
+logo_width <- round(img_info_scaled$width * 0.15)  # 8% of image width
+logo_scaled <- magick::image_scale(logo_img, paste0(logo_width, "x"))
+
+# Position logo at right upper corner
+# Note: Since we expanded the canvas, we need to account for the extra width
+expanded_img_info <- magick::image_info(p)  # Get dimensions of expanded image
+logo_offset_x <- round(expanded_img_info$width * 0.12)  # 2% margin from right edge
+logo_offset_y <- round(img_info_scaled$height * 0.04)   # 2% margin from top
+
+# Add logo to the image
+# p <- magick::image_composite(
+#     p,
+#     logo_scaled,
+#     gravity = "southwest",
+#     offset = paste0("+", logo_offset_x, "+", logo_offset_y)
+# )
+
+
+
+
+
+# Save final image
+magick::image_write(p, "3d_Kerala_land_cover_final3.png")
+```
+
+
+```{r}
+# Legend & final composite
+legend_name <- "land_cover_legend.png"
+png(legend_name, bg = "transparent", width = 800, height = 400)  
+par(family = "mono", mar = c(1,1,1,1))
+plot(NULL, xaxt="n", yaxt="n", bty="n", ylab="", xlab="", 
+     xlim=0:1, ylim=0:1, xaxs="i", yaxs="i")
+legend(
+    "center",
+    legend = c("Water", "Trees", "Crops", "Built area", "Rangeland"),
+    pch = 15, cex = 3.2, pt.cex = 2.5, bty = "n",   # bigger legend text and boxes
+    col = c(cols[c(1:2, 4:5, 9)]),
+    fill = c(cols[c(1:2, 4:5, 9)]),
+    border = "grey20",
+    text.col = "black",
+    x.intersp = 1.2,
+    y.intersp = 1.5
+)
+dev.off()
+
+# Read images
+lc_img <- magick::image_read(filename)
+my_legend <- magick::image_read(legend_name)
+
+# Get image dimensions for better positioning
+img_info <- magick::image_info(lc_img)
+img_width <- img_info$width
+img_height <- img_info$height
+
+# Scale main image
+lc_img_scaled <- magick::image_scale(lc_img, "x7000")
+img_info_scaled <- magick::image_info(lc_img_scaled)
+
+# Scale legend larger (increased from 0.55 to 0.65)
+legend_width <- round(img_info_scaled$width * 0.65)  
+my_legend_scaled <- magick::image_scale(
+    magick::image_background(my_legend, "none"), 
+    paste0(legend_width, "x")
+)
+
+# Start with scaled main image
+p <- lc_img_scaled
+
+# Expand canvas to the left for legend space
+extra_width <- round(img_info_scaled$width * 0.15)  # Add 15% more width to the left
+expanded_img <- magick::image_border(p, color = "white", geometry = paste0(extra_width, "x0"))
+
+# Position the legend in the new space
+legend_offset_x <- round(extra_width * 0.1)
+legend_offset_y <- round(img_info_scaled$height * 0.1)
+
+p <- magick::image_composite(
+    expanded_img,
+    my_legend_scaled,
+    gravity = "northeast",
+    offset = paste0("+", legend_offset_x, "+", legend_offset_y)
+)
+
+
+# logo_img <- magick::image_read("logogp.png")
+# logo_width <- round(img_info_scaled$width * 0.15)
+# logo_scaled <- magick::image_scale(logo_img, paste0(logo_width, "x"))
+# expanded_img_info <- magick::image_info(p)
+# logo_offset_x <- round(expanded_img_info$width * 0.12)
+# logo_offset_y <- round(img_info_scaled$height * 0.04)
+# p <- magick::image_composite(
+#     p,
+#     logo_scaled,
+#     gravity = "southwest",
+#     offset = paste0("+", logo_offset_x, "+", logo_offset_y)
+# )
+
+# Save final image
+magick::image_write(p, "3d_Kerala_land_cover_final3.png")
+
+```
+
+```{r}
+
+```
+
